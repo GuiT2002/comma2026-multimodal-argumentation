@@ -5,6 +5,8 @@ import re
 from contextlib import ExitStack
 from pathlib import Path
 
+from validation import EXPERIMENTS, read_result_file
+
 BASE_DIR = Path(__file__).resolve().parent
 MODELS = {
     "deepseek": "deepseek-flash",
@@ -17,12 +19,6 @@ RESULT_DIRECTORIES = {
     "claude": "claude-sonnet",
 }
 CLAUDE_MAX_TOKENS = 8192
-EXPERIMENTS = (
-    "without_enthymeme",
-    "without_context",
-    "without_image",
-    "all_inputs",
-)
 
 
 def encode_image(image_path):
@@ -139,9 +135,9 @@ def build_prompt_without_image(examples_list, enthymeme, context):
 def load_datasets(base_dir):
     tests_dir = base_dir / "tests"
     test_paths = sorted(path for path in tests_dir.glob("*.tsv") if path.is_file())
-    if len(test_paths) != 3:
+    if len(test_paths) not in (3, 4):
         raise ValueError(
-            f"{tests_dir} must contain exactly three .tsv files, one per class "
+            f"{tests_dir} must contain three or four .tsv files, one per class "
             f"(found: {len(test_paths)})."
         )
 
@@ -162,9 +158,11 @@ def load_datasets(base_dir):
     return datasets
 
 
-def create_model_clients(args, stack):
+def create_model_clients(args, stack, providers=None):
     model_clients = []
     for provider, model in MODELS.items():
+        if providers is not None and provider not in providers:
+            continue
         api_key = getattr(args, f"{provider}_api_key")
         if api_key is None:
             continue
@@ -277,6 +275,21 @@ def write_results(output_path, model_clients, rows):
             output_file.write("\t".join(spreadsheet_cell(value) for value in row) + "\n")
 
 
+def has_complete_results(path, class_name, case_count):
+    """Check that the saved class has every case and experiment response."""
+    try:
+        _, responses = read_result_file(path, class_name, case_count)
+    except FileNotFoundError:
+        return False
+    except (csv.Error, ValueError) as exc:
+        print(f"Regenerating {path}: {exc}")
+        return False
+    if any(not response.strip() for row in responses for response in row):
+        print(f"Regenerating {path}: one or more responses are empty.")
+        return False
+    return True
+
+
 def nonempty_api_key(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("The API key must not be empty.")
@@ -286,7 +299,7 @@ def nonempty_api_key(value):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description=(
-            "Run all three classes in tests/ with the models selected by their API keys."
+            "Run pending classes in tests/ with the models selected by their API keys."
         ),
         allow_abbrev=False,
     )
@@ -306,14 +319,35 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
-    datasets = load_datasets(BASE_DIR)
+    selected_providers = [
+        provider for provider in MODELS if getattr(args, f"{provider}_api_key") is not None
+    ]
+    pending_classes = []
+    pending_providers = set()
+    for dataset in load_datasets(BASE_DIR):
+        class_name, _, _, image_paths = dataset
+        output_paths = {}
+        for provider in selected_providers:
+            path = BASE_DIR / "results" / RESULT_DIRECTORIES[provider] / f"{class_name}.txt"
+            if has_complete_results(path, class_name, len(image_paths)):
+                print(f"Already complete: {path}")
+                continue
+            output_paths[provider] = path
+        if output_paths:
+            pending_classes.append((dataset, output_paths))
+            pending_providers.update(output_paths)
+    if not pending_classes:
+        return
+
     with (BASE_DIR / "all_examples.txt").open("r", encoding="utf-8") as examples_file:
         examples_list = examples_file.readlines()
 
     with ExitStack() as stack:
-        model_clients = create_model_clients(args, stack)
-        for class_name, enthymemes_list, contexts_list, image_paths in datasets:
-            rows_by_model = [[] for _ in model_clients]
+        model_clients = create_model_clients(args, stack, pending_providers)
+        for dataset, output_paths in pending_classes:
+            class_name, enthymemes_list, contexts_list, image_paths = dataset
+            class_clients = [client for client in model_clients if client[0] in output_paths]
+            rows_by_model = [[] for _ in class_clients]
             for test_n, (enthymeme, context, image_path) in enumerate(
                 zip(enthymemes_list, contexts_list, image_paths), start=1
             ):
@@ -321,7 +355,7 @@ def main(argv=None):
                 for experiment in EXPERIMENTS:
                     print(f"{class_name}: case {test_n}/{len(enthymemes_list)}, {experiment}")
                     responses[experiment] = run_experiment(
-                        model_clients, examples_list, enthymeme, context, image_path, experiment
+                        class_clients, examples_list, enthymeme, context, image_path, experiment
                     )
                 # Keep the original case and leave Expected Output for manual entry.
                 row = [enthymeme, context, image_path.relative_to(BASE_DIR).as_posix(), ""]
@@ -330,11 +364,9 @@ def main(argv=None):
                         responses[experiment][model_index]
                         for experiment in EXPERIMENTS
                     ])
-            for model_client, rows in zip(model_clients, rows_by_model):
+            for model_client, rows in zip(class_clients, rows_by_model):
                 provider, _, _ = model_client
-                output_path = (
-                    BASE_DIR / "results" / RESULT_DIRECTORIES[provider] / f"{class_name}.txt"
-                )
+                output_path = output_paths[provider]
                 write_results(output_path, [model_client], rows)
                 print(f"Results saved to {output_path}")
 

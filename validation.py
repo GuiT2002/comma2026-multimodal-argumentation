@@ -13,7 +13,7 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 JUDGE_MODEL = "deepseek-v4-pro"
-CLASSES = ("class1", "class2", "class3")
+CLASSES = ("class1", "class2", "class3", "class4")
 EXPERIMENTS = (
     "without_enthymeme",
     "without_context",
@@ -21,6 +21,7 @@ EXPERIMENTS = (
     "all_inputs",
 )
 REQUIRED_SCHEME_PREDICATES = {"position_to_know", "asserts", "contain"}
+CLASS_SCHEME_PREDICATES = {"class4": {"requires", "under_circunstance", "carry_out"}}
 CSV_HEADER = ("expected_output", "model_output", "scheme_correct", "semantic_match")
 SEMANTIC_PROMPT = """You evaluate semantic correspondence between argument conclusions.
 The user supplies a JSON object with an expected_output and a model_output.
@@ -123,15 +124,17 @@ def extract_predicates(text: str) -> set[str]:
     return set(re.findall(pattern, normalize_output(text)))
 
 
-def scheme_correct(output: str) -> bool:
-    """Keep the professor's Position to Know predicate-presence criterion."""
-    return REQUIRED_SCHEME_PREDICATES.issubset(extract_predicates(output))
+def scheme_correct(output: str, class_name: str = "class1") -> bool:
+    """Check whether the output contains the predicates required by its class."""
+    required = CLASS_SCHEME_PREDICATES.get(class_name, REQUIRED_SCHEME_PREDICATES)
+    return required.issubset(extract_predicates(output))
 
 
 @dataclass
 class ValidationJob:
     output_path: Path
     pairs: list[tuple[str, str]]
+    class_name: str = "class1"
 
 
 def read_result_file(path: Path, class_name: str, expected_count: int):
@@ -171,14 +174,7 @@ def read_result_file(path: Path, class_name: str, expected_count: int):
 
 
 def load_jobs(results_dir: Path, expected_dir: Path, output_dir: Path):
-    """Build one job per model/class/column from tab-delimited TXT results."""
-    expected_by_class = {}
-    for class_name in CLASSES:
-        path = expected_dir / f"{class_name}.txt"
-        arguments = path.read_text(encoding="utf-8-sig").splitlines()
-        if not arguments or any(not line.strip().startswith("[") for line in arguments):
-            raise ValueError(f"{path}: expected one nonempty argument per line.")
-        expected_by_class[class_name] = arguments
+    """Build one job per model/class/column with tab-delimited TXT results."""
     if not results_dir.is_dir():
         raise ValueError(f"Result directory not found: {results_dir}")
     model_dirs = sorted(
@@ -187,12 +183,22 @@ def load_jobs(results_dir: Path, expected_dir: Path, output_dir: Path):
     )
     if not model_dirs:
         raise ValueError(f"No model directories found in {results_dir}.")
+    expected_by_class = {}
     jobs = []
     for model_dir in model_dirs:
-        for class_name, expected in expected_by_class.items():
+        for class_name in CLASSES:
             source = model_dir / f"{class_name}.txt"
+            if not source.exists():
+                continue
             if not source.is_file():
-                raise ValueError(f"Missing tab-delimited result file: {source}")
+                raise ValueError(f"Expected a tab-delimited result file: {source}")
+            if class_name not in expected_by_class:
+                path = expected_dir / f"{class_name}.txt"
+                arguments = path.read_text(encoding="utf-8-sig").splitlines()
+                if not arguments or any(not line.strip().startswith("[") for line in arguments):
+                    raise ValueError(f"{path}: expected one nonempty argument per line.")
+                expected_by_class[class_name] = arguments
+            expected = expected_by_class[class_name]
             _, responses = read_result_file(source, class_name, len(expected))
             for column in range(4):
                 pairs = [
@@ -200,7 +206,9 @@ def load_jobs(results_dir: Path, expected_dir: Path, output_dir: Path):
                     for argument, response in zip(expected, responses)
                 ]
                 output_path = output_dir / f"{model_dir.name}_{class_name}_col{column + 1}.csv"
-                jobs.append(ValidationJob(output_path, pairs))
+                jobs.append(ValidationJob(output_path, pairs, class_name))
+    if not jobs:
+        raise ValueError(f"No class result files found in {results_dir}.")
     return jobs
 
 
@@ -218,7 +226,7 @@ def completed_rows(job: ValidationJob) -> int:
     for case_number, (row, pair) in enumerate(zip(rows, job.pairs), 1):
         if len(row) != 4 or row[2] not in {"yes", "no"} or row[3] not in {"yes", "no"}:
             raise ValueError(f"{job.output_path}, case {case_number}: invalid evaluation.")
-        scheme = "yes" if scheme_correct(pair[1]) else "no"
+        scheme = "yes" if scheme_correct(pair[1], job.class_name) else "no"
         if row[:2] != list(pair) or row[2] != scheme:
             raise ValueError(
                 f"{job.output_path}, case {case_number}: saved data differs from "
@@ -257,16 +265,13 @@ def semantic_correct(client, expected_output: str, model_output: str) -> str:
     raise ValueError("DeepSeek did not return exactly yes or no after three attempts.")
 
 
-def run_validation(jobs, completed, client):
+def run_validation(pending_jobs, client):
     """Flush each evaluated case so interrupted runs can resume without duplication."""
-    for job, start in zip(jobs, completed):
-        if start == len(job.pairs):
-            print(f"Already complete: {job.output_path.name}")
-            continue
+    for job, start in pending_jobs:
         for index in range(start, len(job.pairs)):
             expected, generated = job.pairs[index]
             print(f"{job.output_path.name}: case {index + 1}/{len(job.pairs)}", flush=True)
-            scheme = "yes" if scheme_correct(generated) else "no"
+            scheme = "yes" if scheme_correct(generated, job.class_name) else "no"
             try:
                 semantic = semantic_correct(client, expected, generated)
             except Exception as exc:
@@ -288,8 +293,8 @@ def run_validation(jobs, completed, client):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description=(
-            "Validate all models, three classes, and four experiment columns. "
-            "Existing matching evaluations are resumed automatically."
+            "Validate available model and class results across four experiment columns. "
+            "Skip completed classes and resume unfinished files."
         ),
         allow_abbrev=False,
     )
@@ -310,12 +315,18 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     jobs = load_jobs(args.results_dir, args.expected_dir, args.output_dir)
-    completed = [completed_rows(job) for job in jobs]
-    total = sum(len(job.pairs) for job in jobs)
-    pending = total - sum(completed)
+    pending_jobs = []
+    total = pending = 0
+    for job in jobs:
+        count = len(job.pairs)
+        start = completed_rows(job)
+        total += count
+        if start < count:
+            pending_jobs.append((job, start))
+            pending += count - start
     print(f"Validation files: {len(jobs)}; evaluations: {total}; pending: {pending}.")
     print("Columns: " + ", ".join(f"col{i}={name}" for i, name in enumerate(EXPERIMENTS, 1)))
-    if args.dry_run or pending == 0:
+    if args.dry_run or not pending_jobs:
         return
     if not args.deepseek_api_key or not args.deepseek_api_key.strip():
         raise ValueError("Provide --deepseek-api-key or set DEEPSEEK_API_KEY.")
@@ -327,8 +338,8 @@ def main(argv=None):
         timeout=60.0,
         max_retries=2,
     ) as client:
-        run_validation(jobs, completed, client)
-    print(f"Completed {total} evaluations in {len(jobs)} CSV files.")
+        run_validation(pending_jobs, client)
+    print(f"Completed {pending} evaluations in {len(pending_jobs)} CSV files.")
 
 
 if __name__ == "__main__":

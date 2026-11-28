@@ -5,3 +5,4 @@ dataset/
 test_geminy.py
 __pycache__
 *.zip
+/links.txt

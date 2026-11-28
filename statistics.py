@@ -20,6 +20,7 @@ CLASS_LABELS = {
     "class1": "Geographic",
     "class2": "Temporal",
     "class3": "Geographic + Temporal",
+    "class4": "Established Rule",
 }
 EXPERIMENTS = {
     1: ("without_enthymeme", "Image + Context"),
@@ -28,7 +29,7 @@ EXPERIMENTS = {
     4: ("all_inputs", "Enthymeme + Image + Context"),
 }
 FILE_PATTERN = re.compile(
-    r"(?P<model>.+)_(?P<class_name>class[1-3])_col(?P<column>[1-4])\.csv"
+    r"(?P<model>.+)_(?P<class_name>class[1-4])_col(?P<column>[1-4])\.csv"
 )
 OUTCOMES = (("yes", "yes"), ("yes", "no"), ("no", "yes"), ("no", "no"))
 
@@ -87,7 +88,7 @@ def load_validation_batches(validation_dir):
             raise ValueError(
                 f"{path}: expected a filename such as "
                 "claude-sonnet_class1_col1.csv "
-                "(classes 1-3, columns 1-4)."
+                "(classes 1-4, columns 1-4)."
             )
         with path.open("r", encoding="utf-8-sig", newline="") as stream:
             outcomes = read_outcomes(stream, path)
