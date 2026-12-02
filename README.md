@@ -1,3 +1,6 @@
+### Generative AI usage in this work
+Codex (GPT 6.1 Sol) was used to help generating "statistics.py". The workflows of "main.py" and "validation.py" were designed by hand and then we used Codex to make both codes capable of running the reconstruction and validation tasks from the command line with one model at a time (instead of all models together in a single run). Codex was also used to summarize the documentation. Generative AI was not used in any way in the dataset; the /tests/ content were all manually annotated and all images were manually extracted from YouTube.
+
 # Multimodal argumentation experiments
 
 Run argument formalization experiments with DeepSeek, OpenAI, and/or Claude, validate the generated arguments, and print evaluation statistics.
@@ -206,6 +209,3 @@ python3 main.py --help
 python3 validation.py --help
 python3 statistics.py --help
 ```
-
-### Generative AI use in this work
-Codex (GPT 6.1 Sol) was used to help generating statistics.py, and it was used in main.py and validation.py to make the workflow capable of using other models in the reconstruction task and validation from the command line. It was also used to summarize the documentation. Codex was not used in any way in the dataset; the /tests/ content were all manually annotated and all images were extracted from YouTube. 
